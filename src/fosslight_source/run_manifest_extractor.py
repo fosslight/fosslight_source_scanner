@@ -7,6 +7,7 @@ import json
 import re
 import logging
 from typing import Optional
+from defusedxml.ElementTree import parse as parse_xml
 from fosslight_util.get_pom_license import get_license_from_pom
 import fosslight_util.constant as constant
 
@@ -383,6 +384,55 @@ def get_licenses_from_huggingface_metadata(file_path: str) -> list[str]:
     return licenses
 
 
+def get_licenses_from_nuspec(file_path: str) -> list[str]:
+    """Extract licenses from a NuGet .nuspec manifest.
+
+    type="expression" is an SPDX expression. type="file" names a packaged
+    license file and returns [] without reading that file. When license is
+    absent, a licenses.nuget.org licenseUrl contributes its SPDX id.
+    """
+    try:
+        root = parse_xml(file_path).getroot()
+    except Exception as ex:
+        logger.info(f"Failed to read nuspec {file_path}: {ex}")
+        return []
+
+    license_el = None
+    license_url_el = None
+    for el in root.iter():
+        name = el.tag.rsplit('}', 1)[-1] if isinstance(el.tag, str) else ''
+        if name == 'license' and license_el is None:
+            license_el = el
+        elif name == 'licenseUrl' and license_url_el is None:
+            license_url_el = el
+
+    if license_el is not None:
+        license_type = (license_el.get('type') or '').strip().lower()
+        text = (license_el.text or '').strip()
+        if license_type == 'file' or not text or text.upper() == 'UNLICENSED':
+            return []
+        if license_type not in ('expression', ''):
+            return []
+        return _split_spdx_expression(text)
+
+    if license_url_el is None:
+        return []
+    return _licenses_from_nuget_license_url(license_url_el.text or '')
+
+
+def _licenses_from_nuget_license_url(url: str) -> list[str]:
+    text = (url or '').strip()
+    marker = '://licenses.nuget.org/'
+    idx = text.lower().find(marker)
+    if idx < 0:
+        return []
+    token = text[idx + len(marker):].split('/', 1)[0]
+    token = token.split('?', 1)[0].split('#', 1)[0].strip()
+    if not token or token.upper() == 'UNLICENSED':
+        return []
+    return _split_spdx_expression(token)
+
+
 def get_manifest_licenses(file_path: str) -> Optional[list[str]]:
     """Extract licenses from a manifest file.
 
@@ -400,6 +450,12 @@ def get_manifest_licenses(file_path: str) -> Optional[list[str]]:
             return [x.strip() for x in pom_licenses.split(', ') if x.strip()]
         except Exception as ex:
             logger.info(f"Failed to extract license from POM {file_path}: {ex}")
+            return []
+    elif os.path.basename(file_path).lower().endswith('.nuspec'):
+        try:
+            return get_licenses_from_nuspec(file_path)
+        except Exception as ex:
+            logger.info(f"Failed to extract license from nuspec {file_path}: {ex}")
             return []
     elif os.path.basename(file_path).lower() == 'package.json':
         try:
