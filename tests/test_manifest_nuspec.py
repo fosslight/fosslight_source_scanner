@@ -66,6 +66,28 @@ def test_other_license_url_is_empty(tmp_path):
     assert get_licenses_from_nuspec(str(path)) == []
 
 
+def test_license_url_decodes_expression_and_keeps_plus(tmp_path):
+    encoded = _write(
+        tmp_path,
+        "<licenseUrl>https://licenses.nuget.org/%28MIT%20OR%20Apache-2.0%29</licenseUrl>",
+    )
+    licenses, comment = get_manifest_licenses_and_comment(str(encoded))
+    assert licenses == ["MIT", "Apache-2.0"]
+    assert comment == "(MIT OR Apache-2.0)"
+
+    plus = _write(
+        tmp_path,
+        "<licenseUrl>https://licenses.nuget.org/Apache-2.0+</licenseUrl>",
+    )
+    assert get_licenses_from_nuspec(str(plus)) == ["Apache-2.0+"]
+
+    embedded = _write(
+        tmp_path,
+        "<licenseUrl>https://example.org/?target=https://licenses.nuget.org/MIT</licenseUrl>",
+    )
+    assert get_licenses_from_nuspec(str(embedded)) == []
+
+
 def test_get_manifest_licenses_dispatches_nuspec(tmp_path):
     path = _write(tmp_path, '<license type="expression">Apache-2.0</license>')
     assert get_manifest_licenses(str(path)) == ["Apache-2.0"]

@@ -8,6 +8,7 @@ import re
 import logging
 import contextvars
 from typing import Optional
+from urllib.parse import unquote, urlparse
 from defusedxml.ElementTree import parse as parse_xml
 from fosslight_util.get_pom_license import get_license_from_pom
 import fosslight_util.constant as constant
@@ -434,13 +435,11 @@ def get_licenses_from_nuspec(file_path: str) -> list[str]:
 
 
 def _licenses_from_nuget_license_url(url: str) -> list[str]:
-    text = (url or '').strip()
-    marker = '://licenses.nuget.org/'
-    idx = text.lower().find(marker)
-    if idx < 0:
+    parsed = urlparse((url or '').strip())
+    if parsed.hostname != 'licenses.nuget.org':
         return []
-    token = text[idx + len(marker):].split('/', 1)[0]
-    token = token.split('?', 1)[0].split('#', 1)[0].strip()
+    # unquote, not unquote_plus: '+' belongs to SPDX ids such as Apache-2.0+.
+    token = unquote(parsed.path.lstrip('/').split('/', 1)[0]).strip()
     if not token or token.upper() == 'UNLICENSED':
         return []
     return _split_spdx_expression(token)
