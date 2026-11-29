@@ -30,7 +30,10 @@ def test_metadata_collector_adds_android_bp_without_license_extraction(tmp_path)
     package_json = tmp_path / "package.json"
     package_json.write_text('{"license": "MIT"}', encoding="utf-8")
 
-    with patch("fosslight_source.cli.get_manifest_licenses", wraps=get_manifest_licenses) as mock_get:
+    with patch(
+        "fosslight_source.run_manifest_extractor.get_manifest_licenses",
+        wraps=get_manifest_licenses,
+    ) as mock_get:
         spdx_downloads, manifest_licenses = metadata_collector(str(tmp_path), set())
 
     assert spdx_downloads == {}

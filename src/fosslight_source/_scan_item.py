@@ -18,6 +18,7 @@ _notice_filename = ['licen[cs]e[s]?', 'notice[s]?', 'legal', 'copyright[s]?', 'c
                     'apache[-,_]?[1-2]?[.,-,_]?[0-2]?']
 _manifest_filename = [
     r'.*\.pom$',
+    r'.*\.nuspec$',
     r'package\.json$',
     r'composer\.json$',
     r'setup\.py$',

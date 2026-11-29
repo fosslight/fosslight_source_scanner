@@ -6,15 +6,30 @@ import os
 import json
 import re
 import logging
+import contextvars
 from typing import Optional
+from urllib.parse import unquote, urlparse
+from defusedxml.ElementTree import parse as parse_xml
 from fosslight_util.get_pom_license import get_license_from_pom
 import fosslight_util.constant as constant
 
 logger = logging.getLogger(constant.LOGGER_NAME)
+_OR_OPERATOR = re.compile(r'\s+OR\s+|\|\|', re.IGNORECASE)
+# Set only while get_manifest_licenses_and_comment runs, so each SPDX split
+# can keep the original expression without changing extractor return values.
+_or_expression_comments: contextvars.ContextVar[Optional[list[str]]] = contextvars.ContextVar(
+    "manifest_or_expression_comments", default=None
+)
 
 
 def _split_spdx_expression(value: str) -> list[str]:
-    parts = re.split(r'\s+(?:OR|AND)\s+|[|]{2}|&&', value, flags=re.IGNORECASE)
+    text = (value or "").strip()
+    comments = _or_expression_comments.get()
+    if comments is not None and text and _OR_OPERATOR.search(text):
+        comment = re.sub(r'\s*\|\|\s*', ' OR ', text).strip()
+        if comment not in comments:
+            comments.append(comment)
+    parts = re.split(r'\s+(?:OR|AND)\s+|[|]{2}|&&', text, flags=re.IGNORECASE)
     tokens: list[str] = []
     for part in parts:
         token = part.strip().strip('()')
@@ -383,6 +398,64 @@ def get_licenses_from_huggingface_metadata(file_path: str) -> list[str]:
     return licenses
 
 
+def get_licenses_from_nuspec(file_path: str) -> list[str]:
+    """Extract licenses from a NuGet .nuspec manifest.
+
+    type="expression" is an SPDX expression. type="file" names a packaged
+    license file and returns [] without reading that file. When license is
+    absent, a licenses.nuget.org licenseUrl contributes its SPDX id.
+    """
+    try:
+        root = parse_xml(file_path).getroot()
+    except Exception as ex:
+        logger.info(f"Failed to read nuspec {file_path}: {ex}")
+        return []
+
+    license_el = None
+    license_url_el = None
+    for el in root.iter():
+        name = el.tag.rsplit('}', 1)[-1] if isinstance(el.tag, str) else ''
+        if name == 'license' and license_el is None:
+            license_el = el
+        elif name == 'licenseUrl' and license_url_el is None:
+            license_url_el = el
+
+    if license_el is not None:
+        license_type = (license_el.get('type') or '').strip().lower()
+        text = (license_el.text or '').strip()
+        if license_type == 'file' or not text or text.upper() == 'UNLICENSED':
+            return []
+        if license_type not in ('expression', ''):
+            return []
+        return _split_spdx_expression(text)
+
+    if license_url_el is None:
+        return []
+    return _licenses_from_nuget_license_url(license_url_el.text or '')
+
+
+def _licenses_from_nuget_license_url(url: str) -> list[str]:
+    parsed = urlparse((url or '').strip())
+    if parsed.hostname != 'licenses.nuget.org':
+        return []
+    # unquote, not unquote_plus: '+' belongs to SPDX ids such as Apache-2.0+.
+    token = unquote(parsed.path.lstrip('/').split('/', 1)[0]).strip()
+    if not token or token.upper() == 'UNLICENSED':
+        return []
+    return _split_spdx_expression(token)
+
+
+def get_manifest_licenses_and_comment(file_path: str) -> tuple[Optional[list[str]], str]:
+    """Licenses plus the original expression when an OR operator split it."""
+    comments: list[str] = []
+    token = _or_expression_comments.set(comments)
+    try:
+        licenses = get_manifest_licenses(file_path)
+    finally:
+        _or_expression_comments.reset(token)
+    return licenses, ", ".join(comments)
+
+
 def get_manifest_licenses(file_path: str) -> Optional[list[str]]:
     """Extract licenses from a manifest file.
 
@@ -400,6 +473,12 @@ def get_manifest_licenses(file_path: str) -> Optional[list[str]]:
             return [x.strip() for x in pom_licenses.split(', ') if x.strip()]
         except Exception as ex:
             logger.info(f"Failed to extract license from POM {file_path}: {ex}")
+            return []
+    elif os.path.basename(file_path).lower().endswith('.nuspec'):
+        try:
+            return get_licenses_from_nuspec(file_path)
+        except Exception as ex:
+            logger.info(f"Failed to extract license from nuspec {file_path}: {ex}")
             return []
     elif os.path.basename(file_path).lower() == 'package.json':
         try:

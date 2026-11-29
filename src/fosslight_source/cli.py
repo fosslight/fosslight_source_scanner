@@ -28,7 +28,7 @@ import yaml
 import tqdm
 import argparse
 from .run_spdx_extractor import get_spdx_downloads
-from .run_manifest_extractor import get_manifest_licenses
+from .run_manifest_extractor import get_manifest_licenses_and_comment
 from ._scan_item import SourceItem, resolve_kb_config, is_notice_file, is_manifest_file
 from ._kb_client import create_kb_ssl_context, fetch_origin_urls_via_scan_job
 from fosslight_util.cover import dump_result_log
@@ -468,7 +468,8 @@ def merge_results(
                 new_result_item.download_location = download_location
                 scancode_result.append(new_result_item)
     if manifest_licenses:
-        for file_name, licenses in manifest_licenses.items():
+        for file_name, entry in manifest_licenses.items():
+            licenses, or_comment = _split_manifest_license_entry(entry)
             # None: marker-only (keep ScanCode). list (incl. []): overwrite with extracted result.
             keep_scancode_licenses = licenses is None
             license_list = [] if keep_scancode_licenses else licenses
@@ -486,6 +487,8 @@ def merge_results(
             item.licenses = []
             if valid_licenses:
                 item.licenses = valid_licenses
+            if or_comment:
+                item.comment = or_comment
 
     kb_origin_urls: dict[str, str] = {}
     kb_status_message: Optional[str] = None
@@ -521,6 +524,18 @@ def merge_results(
         ]
 
     return scancode_result, kb_status_message, kb_requested_count, kb_returned_count
+
+
+def _split_manifest_license_entry(entry):
+    """Return (licenses, or_comment). or_comment is the unsplit OR expression."""
+    if (
+        isinstance(entry, tuple)
+        and len(entry) == 2
+        and isinstance(entry[1], str)
+        and (entry[0] is None or isinstance(entry[0], list))
+    ):
+        return entry[0], entry[1]
+    return entry, ""
 
 
 def _get_or_append_source_item(
@@ -766,7 +781,12 @@ def metadata_collector(path_to_scan: str, excluded_files: set) -> tuple[dict, di
 
             if is_manifest_file(file_path):
                 # Preserve None (marker-only); do not coerce with `or []`.
-                manifest_licenses[rel_path_file] = get_manifest_licenses(file_path)
+                # (licenses, comment) when OR split the SPDX expression.
+                licenses, or_comment = get_manifest_licenses_and_comment(file_path)
+                if or_comment:
+                    manifest_licenses[rel_path_file] = (licenses, or_comment)
+                else:
+                    manifest_licenses[rel_path_file] = licenses
 
     return spdx_downloads, manifest_licenses
 
