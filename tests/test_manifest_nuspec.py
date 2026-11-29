@@ -78,6 +78,13 @@ def test_or_split_keeps_original_expression_for_comment(tmp_path):
     assert comment == "(BSD-2-Clause OR MIT)"
 
 
+def test_double_pipe_is_written_as_or(tmp_path):
+    path = _write(tmp_path, '<license type="expression">(MIT||Apache-2.0)</license>')
+    licenses, comment = get_manifest_licenses_and_comment(str(path))
+    assert licenses == ["MIT", "Apache-2.0"]
+    assert comment == "(MIT OR Apache-2.0)"
+
+
 def test_and_split_has_no_comment(tmp_path):
     path = _write(tmp_path, '<license type="expression">MIT AND Apache-2.0</license>')
     licenses, comment = get_manifest_licenses_and_comment(str(path))

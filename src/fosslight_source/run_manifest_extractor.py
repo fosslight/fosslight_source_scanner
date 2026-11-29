@@ -24,8 +24,10 @@ _or_expression_comments: contextvars.ContextVar[Optional[list[str]]] = contextva
 def _split_spdx_expression(value: str) -> list[str]:
     text = (value or "").strip()
     comments = _or_expression_comments.get()
-    if comments is not None and text and _OR_OPERATOR.search(text) and text not in comments:
-        comments.append(text)
+    if comments is not None and text and _OR_OPERATOR.search(text):
+        comment = re.sub(r'\s*\|\|\s*', ' OR ', text).strip()
+        if comment not in comments:
+            comments.append(comment)
     parts = re.split(r'\s+(?:OR|AND)\s+|[|]{2}|&&', text, flags=re.IGNORECASE)
     tokens: list[str] = []
     for part in parts:
