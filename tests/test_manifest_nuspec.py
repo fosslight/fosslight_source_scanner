@@ -2,10 +2,12 @@
 # SPDX-License-Identifier: Apache-2.0
 """Tests for .nuspec manifest license extraction."""
 
-from fosslight_source._scan_item import is_manifest_file
+from fosslight_source._scan_item import SourceItem, is_manifest_file
+from fosslight_source.cli import merge_results
 from fosslight_source.run_manifest_extractor import (
     get_licenses_from_nuspec,
     get_manifest_licenses,
+    get_manifest_licenses_and_comment,
 )
 
 _NUSPEC = """<?xml version="1.0" encoding="utf-8"?>
@@ -67,3 +69,46 @@ def test_other_license_url_is_empty(tmp_path):
 def test_get_manifest_licenses_dispatches_nuspec(tmp_path):
     path = _write(tmp_path, '<license type="expression">Apache-2.0</license>')
     assert get_manifest_licenses(str(path)) == ["Apache-2.0"]
+
+
+def test_or_split_keeps_original_expression_for_comment(tmp_path):
+    path = _write(tmp_path, '<license type="expression">(BSD-2-Clause OR MIT)</license>')
+    licenses, comment = get_manifest_licenses_and_comment(str(path))
+    assert licenses == ["BSD-2-Clause", "MIT"]
+    assert comment == "(BSD-2-Clause OR MIT)"
+
+
+def test_and_split_has_no_comment(tmp_path):
+    path = _write(tmp_path, '<license type="expression">MIT AND Apache-2.0</license>')
+    licenses, comment = get_manifest_licenses_and_comment(str(path))
+    assert licenses == ["MIT", "Apache-2.0"]
+    assert comment == ""
+
+
+def test_or_inside_license_id_is_not_a_comment(tmp_path):
+    path = _write(tmp_path, '<license type="expression">GPL-2.0-or-later</license>')
+    licenses, comment = get_manifest_licenses_and_comment(str(path))
+    assert licenses == ["GPL-2.0-or-later"]
+    assert comment == ""
+
+
+def test_merge_writes_or_expression_to_comment():
+    merged, _, _, _ = merge_results(
+        scancode_result=[],
+        manifest_licenses={
+            "pkg/Example.nuspec": (["BSD-2-Clause", "MIT"], "(BSD-2-Clause OR MIT)")
+        },
+    )
+    assert len(merged) == 1
+    assert merged[0].comment == "(BSD-2-Clause OR MIT)"
+    assert merged[0].is_manifest_file is True
+
+
+def test_merge_and_expression_leaves_comment_empty():
+    item = SourceItem("pkg/Example.nuspec")
+    merged, _, _, _ = merge_results(
+        scancode_result=[item],
+        manifest_licenses={"pkg/Example.nuspec": ["MIT", "Apache-2.0"]},
+    )
+    assert merged[0].comment == ""
+    assert merged[0].licenses == ["Apache-2.0", "MIT"]

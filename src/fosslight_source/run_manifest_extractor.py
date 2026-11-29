@@ -6,16 +6,27 @@ import os
 import json
 import re
 import logging
+import contextvars
 from typing import Optional
 from defusedxml.ElementTree import parse as parse_xml
 from fosslight_util.get_pom_license import get_license_from_pom
 import fosslight_util.constant as constant
 
 logger = logging.getLogger(constant.LOGGER_NAME)
+_OR_OPERATOR = re.compile(r'\s+OR\s+|\|\|', re.IGNORECASE)
+# Set only while get_manifest_licenses_and_comment runs, so each SPDX split
+# can keep the original expression without changing extractor return values.
+_or_expression_comments: contextvars.ContextVar[Optional[list[str]]] = contextvars.ContextVar(
+    "manifest_or_expression_comments", default=None
+)
 
 
 def _split_spdx_expression(value: str) -> list[str]:
-    parts = re.split(r'\s+(?:OR|AND)\s+|[|]{2}|&&', value, flags=re.IGNORECASE)
+    text = (value or "").strip()
+    comments = _or_expression_comments.get()
+    if comments is not None and text and _OR_OPERATOR.search(text) and text not in comments:
+        comments.append(text)
+    parts = re.split(r'\s+(?:OR|AND)\s+|[|]{2}|&&', text, flags=re.IGNORECASE)
     tokens: list[str] = []
     for part in parts:
         token = part.strip().strip('()')
@@ -431,6 +442,17 @@ def _licenses_from_nuget_license_url(url: str) -> list[str]:
     if not token or token.upper() == 'UNLICENSED':
         return []
     return _split_spdx_expression(token)
+
+
+def get_manifest_licenses_and_comment(file_path: str) -> tuple[Optional[list[str]], str]:
+    """Licenses plus the original expression when an OR operator split it."""
+    comments: list[str] = []
+    token = _or_expression_comments.set(comments)
+    try:
+        licenses = get_manifest_licenses(file_path)
+    finally:
+        _or_expression_comments.reset(token)
+    return licenses, ", ".join(comments)
 
 
 def get_manifest_licenses(file_path: str) -> Optional[list[str]]:
