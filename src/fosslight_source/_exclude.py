@@ -3,10 +3,13 @@
 
 """Source-scanner exclusion helpers (not applied to dependency discovery)."""
 
+import logging
 import os
 
+from fosslight_util.constant import LOGGER_NAME
 from fosslight_util.exclude import is_excluded_filename
 
+logger = logging.getLogger(LOGGER_NAME)
 DEFAULT_SKIP_SMALL_FILE_SIZE = 150
 
 # Build/package config noise for license scans.
@@ -27,7 +30,36 @@ def is_excluded_source_filename(file_path: str) -> bool:
 
 def is_small_file(file_path: str) -> bool:
     """Return whether a file is at or below the KB/SCANOSS size threshold."""
+    return bool(_small_file_reason(file_path))
+
+
+def _small_file_reason(file_path: str, *, normalize_crlf: bool = False) -> str:
+    """Return the KB exclusion reason, optionally accounting for CRLF on Windows."""
     try:
-        return os.path.getsize(file_path) <= DEFAULT_SKIP_SMALL_FILE_SIZE
+        size = os.path.getsize(file_path)
     except OSError:
-        return False
+        return ""
+    if size <= DEFAULT_SKIP_SMALL_FILE_SIZE:
+        return "small_file"
+    max_normalizable_size = 2 * DEFAULT_SKIP_SMALL_FILE_SIZE
+    if not normalize_crlf or size > max_normalizable_size:
+        return ""
+
+    from ._scancode_ignore_binaries import is_binary
+
+    try:
+        if is_binary(file_path):
+            return ""
+        with open(file_path, "rb") as source:
+            contents = source.read(max_normalizable_size + 1)
+    except OSError as error:
+        logger.warning("Cannot check KB line-ending size for %s: %s", file_path, type(error).__name__)
+        return ""
+    if len(contents) != size:
+        logger.warning("Skipping KB line-ending size check: input size changed: %s", file_path)
+        return ""
+    crlf_count = contents.count(b"\r\n")
+    if b"\x00" not in contents and contents.count(b"\r") == crlf_count:
+        if size - crlf_count <= DEFAULT_SKIP_SMALL_FILE_SIZE:
+            return "small_file_normalized"
+    return ""

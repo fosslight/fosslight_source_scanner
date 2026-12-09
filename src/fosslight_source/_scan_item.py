@@ -135,7 +135,7 @@ class SourceItem(FileItem):
                 return "", "binary"
             original_hash = hashlib.md5()
             alternate_hash = hashlib.md5()
-            has_lf = has_crlf = False
+            has_crlf = False
             pending_cr = b""
             with open(file_path, "rb") as source:
                 for chunk in iter(lambda: source.read(65536), b""):
@@ -146,23 +146,19 @@ class SourceItem(FileItem):
                     pending_cr = b"\r" if data.endswith(b"\r") else b""
                     if pending_cr:
                         data = data[:-1]
-                    crlf_count = data.count(b"\r\n")
-                    has_crlf = has_crlf or crlf_count > 0
-                    has_lf = has_lf or data.count(b"\n") > crlf_count
+                    has_crlf = has_crlf or b"\r\n" in data
                     normalized = data.replace(b"\r\n", b"\n")
                     if b"\r" in normalized:
                         return "", "bare_cr"
-                    if has_lf and has_crlf:
-                        return "", "mixed_line_endings"
-                    alternate_hash.update(normalized if has_crlf else data.replace(b"\n", b"\r\n"))
+                    alternate_hash.update(normalized)
             if pending_cr:
                 return "", "bare_cr"
             if original_hash.hexdigest() != self._cached_kb_md5:
                 logger.warning("Skipping KB line-ending fallback: input changed: %s", self.source_name_or_path)
                 return "", "input_changed"
-            if not has_lf and not has_crlf:
-                return "", "no_line_endings"
-            return alternate_hash.hexdigest(), "crlf_to_lf" if has_crlf else "lf_to_crlf"
+            if not has_crlf:
+                return "", "no_crlf"
+            return alternate_hash.hexdigest(), "crlf_to_lf"
         except OSError as error:
             logger.warning("Cannot read KB line-ending fallback input %s: %s",
                            self.source_name_or_path, type(error).__name__)

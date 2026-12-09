@@ -21,7 +21,7 @@ from fosslight_util.correct import correct_with_yaml
 from fosslight_util.parsing_yaml import SUPPORT_OSS_INFO_FILES
 from .run_scancode import run_scan
 from fosslight_util.exclude import get_excluded_paths
-from ._exclude import EXCLUDE_FILENAME_SOURCE, is_excluded_source_filename, is_small_file
+from ._exclude import EXCLUDE_FILENAME_SOURCE, _small_file_reason, is_excluded_source_filename
 from .run_scanoss import run_scanoss_py
 from .run_scanoss import get_scanoss_extra_info
 import yaml
@@ -374,6 +374,7 @@ def _collect_kb_file_hashes(
     """
     file_hashes: list[str] = []
     extra_candidates: list[tuple[SourceItem, str]] = []
+    normalize_crlf = sys.platform == "win32"
 
     for item in scancode_result:
         if item.is_license_text or item.download_location or is_notice_file(item.source_name_or_path):
@@ -386,10 +387,11 @@ def _collect_kb_file_hashes(
         item_path = item.source_name_or_path
         if not os.path.isabs(item_path):
             item_path = os.path.join(path_to_scan, item_path)
-        if is_small_file(item_path):
+        reason = _small_file_reason(item_path, normalize_crlf=normalize_crlf)
+        if reason:
             # An empty cached hash means this item is checked and not KB-eligible.
             item._cached_kb_md5 = ""
-            diagnostics.record_kb_target(item.source_name_or_path, "small_file", source="merged_result")
+            diagnostics.record_kb_target(item.source_name_or_path, reason, source="merged_result")
             continue
         md5_hash, _wfp = item._get_hash(path_to_scan)
         diagnostics.record_kb_target(item.source_name_or_path, "eligible" if md5_hash else "hash_unavailable",
@@ -415,8 +417,9 @@ def _collect_kb_file_hashes(
             )
             diagnostics.record_kb_target(rel_path, reason, source="walk")
             continue
-        if is_small_file(file_path):
-            diagnostics.record_kb_target(rel_path, "small_file", source="walk")
+        reason = _small_file_reason(file_path, normalize_crlf=normalize_crlf)
+        if reason:
+            diagnostics.record_kb_target(rel_path, reason, source="walk")
             continue
         extra_item = SourceItem(rel_path)
         md5_hash, _wfp = extra_item._get_hash(path_to_scan)
@@ -579,7 +582,7 @@ def merge_results(
             kb_status_message = kb_result.failure_message
             kb_requested_count = kb_result.requested_count
             kb_returned_count = kb_result.returned_count
-            if kb_details.unmatched_hashes and not kb_status_message:
+            if sys.platform == "win32" and kb_details.unmatched_hashes and not kb_status_message:
                 fallback_origin_urls, fallback_failure = _lookup_line_ending_fallback(
                     scancode_result + [item for item, _ in extra_candidates], path_to_scan,
                     kb_details.unmatched_hashes, file_hashes, kb_origin_urls, kb_url, kb_token,
