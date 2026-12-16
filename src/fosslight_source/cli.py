@@ -21,7 +21,7 @@ from fosslight_util.correct import correct_with_yaml
 from fosslight_util.parsing_yaml import SUPPORT_OSS_INFO_FILES
 from .run_scancode import run_scan
 from fosslight_util.exclude import get_excluded_paths
-from ._exclude import EXCLUDE_FILENAME_SOURCE, _small_file_reason, is_excluded_source_filename
+from ._exclude import EXCLUDE_FILENAME_SOURCE, is_excluded_source_filename, is_small_file
 from .run_scanoss import run_scanoss_py
 from .run_scanoss import get_scanoss_extra_info
 import yaml
@@ -378,8 +378,7 @@ def _collect_kb_file_hashes(
         item_path = item.source_name_or_path
         if not os.path.isabs(item_path):
             item_path = os.path.join(path_to_scan, item_path)
-        reason = _small_file_reason(item_path, normalize_crlf=normalize_crlf)
-        if reason:
+        if is_small_file(item_path, normalize_crlf=normalize_crlf):
             # An empty cached hash means this item is checked and not KB-eligible.
             item._cached_kb_md5 = ""
             continue
@@ -401,8 +400,7 @@ def _collect_kb_file_hashes(
         if (rel_path in scancode_paths or rel_path in excluded_files
                 or is_excluded_source_filename(rel_path) or is_notice_file(file_path)):
             continue
-        reason = _small_file_reason(file_path, normalize_crlf=normalize_crlf)
-        if reason:
+        if is_small_file(file_path, normalize_crlf=normalize_crlf):
             continue
         extra_item = SourceItem(rel_path)
         md5_hash, _wfp = extra_item._get_hash(path_to_scan)
