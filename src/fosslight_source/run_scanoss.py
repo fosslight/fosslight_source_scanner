@@ -75,7 +75,6 @@ def run_scanoss_py(path_to_scan: str, output_path: str = "", format: list = [],
             timeout=timeout,
             retry=0
         )
-
         # Check API connectivity & API Limit using dummy WFP POST
         try:
             logger.debug(f"|---Checking SCANOSS API connectivity to {scanner.scanoss_api.url}")

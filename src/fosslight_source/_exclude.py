@@ -25,9 +25,30 @@ def is_excluded_source_filename(file_path: str) -> bool:
     return is_excluded_filename(file_path, EXCLUDE_FILENAME_SOURCE)
 
 
-def is_small_file(file_path: str) -> bool:
+def is_small_file(file_path: str, *, normalize_crlf: bool = False) -> bool:
     """Return whether a file is at or below the KB/SCANOSS size threshold."""
     try:
-        return os.path.getsize(file_path) <= DEFAULT_SKIP_SMALL_FILE_SIZE
+        size = os.path.getsize(file_path)
     except OSError:
         return False
+    if size <= DEFAULT_SKIP_SMALL_FILE_SIZE:
+        return True
+    max_normalizable_size = 2 * DEFAULT_SKIP_SMALL_FILE_SIZE
+    if not normalize_crlf or size > max_normalizable_size:
+        return False
+
+    from ._scancode_ignore_binaries import is_binary
+
+    try:
+        if is_binary(file_path):
+            return False
+        with open(file_path, "rb") as source:
+            contents = source.read(max_normalizable_size + 1)
+    except OSError:
+        return False
+    if len(contents) != size:
+        return False
+    crlf_count = contents.count(b"\r\n")
+    if b"\x00" not in contents and contents.count(b"\r") == crlf_count:
+        return size - crlf_count <= DEFAULT_SKIP_SMALL_FILE_SIZE
+    return False
