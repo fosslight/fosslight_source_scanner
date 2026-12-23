@@ -30,7 +30,9 @@ import argparse
 from .run_spdx_extractor import get_spdx_downloads
 from .run_manifest_extractor import get_manifest_licenses_and_comment
 from ._scan_item import SourceItem, resolve_kb_config, is_notice_file, is_manifest_file
-from ._kb_client import create_kb_ssl_context, fetch_origin_urls_via_scan_job
+from ._kb_client import (
+    _fetch_origin_urls_with_misses, create_kb_ssl_context, fetch_origin_urls_via_scan_job,
+)
 from fosslight_util.cover import dump_result_log
 from fosslight_util.time import current_timestamp_utc, format_running_time, timestamp_for_filename
 from fosslight_util.oss_item import ScannerItem
@@ -367,6 +369,7 @@ def _collect_kb_file_hashes(
     """
     file_hashes: list[str] = []
     extra_candidates: list[tuple[SourceItem, str]] = []
+    normalize_crlf = sys.platform == "win32"
 
     for item in scancode_result:
         if item.is_license_text or item.download_location or is_notice_file(item.source_name_or_path):
@@ -375,7 +378,7 @@ def _collect_kb_file_hashes(
         item_path = item.source_name_or_path
         if not os.path.isabs(item_path):
             item_path = os.path.join(path_to_scan, item_path)
-        if is_small_file(item_path):
+        if is_small_file(item_path, normalize_crlf=normalize_crlf):
             # An empty cached hash means this item is checked and not KB-eligible.
             item._cached_kb_md5 = ""
             continue
@@ -397,7 +400,7 @@ def _collect_kb_file_hashes(
         if (rel_path in scancode_paths or rel_path in excluded_files
                 or is_excluded_source_filename(rel_path) or is_notice_file(file_path)):
             continue
-        if is_small_file(file_path):
+        if is_small_file(file_path, normalize_crlf=normalize_crlf):
             continue
         extra_item = SourceItem(rel_path)
         md5_hash, _wfp = extra_item._get_hash(path_to_scan)
@@ -407,6 +410,42 @@ def _collect_kb_file_hashes(
             extra_candidates.append((extra_item, md5_hash))
 
     return file_hashes, extra_candidates
+
+
+def _lookup_line_ending_fallback(
+    items: list[SourceItem], path_to_scan: str, unmatched_hashes: frozenset[str],
+    requested_hashes: list[str], origin_urls: dict[str, str], kb_url: str, kb_token: str,
+) -> tuple[dict[str, str], Optional[str]]:
+    alternate_hashes: dict[str, str] = {}
+    for item in items:
+        original_hash = item._cached_kb_md5
+        if not original_hash or original_hash not in unmatched_hashes or original_hash in alternate_hashes:
+            continue
+        if original_hash in origin_urls:
+            continue
+        alternate_hash, _reason = item._get_line_ending_fallback_hash(path_to_scan)
+        if alternate_hash and alternate_hash != original_hash:
+            alternate_hashes[original_hash] = alternate_hash
+
+    already_requested = set(requested_hashes)
+    extra_hashes = list(dict.fromkeys(
+        value for value in alternate_hashes.values() if value not in already_requested
+    ))
+    extra_urls: dict[str, str] = {}
+    failure_message = None
+    if extra_hashes:
+        result = fetch_origin_urls_via_scan_job(extra_hashes, kb_url, kb_token)
+        extra_urls = result.origin_urls
+        if result.failure_message:
+            failure_message = f"line-ending fallback: {result.failure_message}"
+            logger.warning("KB line-ending fallback failed: %s", result.failure_message)
+
+    matched_urls = {}
+    for original_hash, alternate_hash in alternate_hashes.items():
+        origin_url = origin_urls.get(alternate_hash) or extra_urls.get(alternate_hash)
+        if origin_url:
+            matched_urls[original_hash] = origin_url
+    return matched_urls, failure_message
 
 
 def merge_results(
@@ -494,26 +533,41 @@ def merge_results(
     kb_status_message: Optional[str] = None
     kb_requested_count = 0
     kb_returned_count = 0
+    fallback_origin_urls: dict[str, str] = {}
     extra_candidates: list[tuple[SourceItem, str]] = []
     if run_kb:
         file_hashes, extra_candidates = _collect_kb_file_hashes(
             scancode_result, path_to_scan, excluded_files, hide_progress
         )
         if file_hashes:
-            kb_result = fetch_origin_urls_via_scan_job(file_hashes, kb_url, kb_token)
+            kb_details = _fetch_origin_urls_with_misses(file_hashes, kb_url, kb_token)
+            kb_result = kb_details.result
             kb_origin_urls = kb_result.origin_urls
             kb_status_message = kb_result.failure_message
             kb_requested_count = kb_result.requested_count
             kb_returned_count = kb_result.returned_count
+            if sys.platform == "win32" and kb_details.unmatched_hashes and not kb_status_message:
+                fallback_origin_urls, fallback_failure = _lookup_line_ending_fallback(
+                    scancode_result + [item for item, _ in extra_candidates], path_to_scan,
+                    kb_details.unmatched_hashes, file_hashes, kb_origin_urls, kb_url, kb_token,
+                )
+                kb_origin_urls.update(fallback_origin_urls)
+                kb_returned_count = len(kb_origin_urls)
+                if fallback_failure:
+                    kb_status_message = fallback_failure
 
     for item in scancode_result:
         item.set_oss_item(path_to_scan, kb_origin_urls=kb_origin_urls)
+        if item._cached_kb_md5 in fallback_origin_urls and item.kb_origin_url:
+            item.kb_evidence = "line_ending_fallback"
 
     # Add OSSItem for files in path_to_scan that are not in scancode_result
     # when KB returns an origin URL for their MD5 hash (skip excluded_files)
     if run_kb:
         for extra_item, _md5_hash in extra_candidates:
             extra_item.set_oss_item(path_to_scan, kb_origin_urls=kb_origin_urls)
+            if _md5_hash in fallback_origin_urls and extra_item.kb_origin_url:
+                extra_item.kb_evidence = "line_ending_fallback"
             if extra_item.download_location:
                 scancode_result.append(extra_item)
 
@@ -697,7 +751,8 @@ def run_scanners(
             if selected_scanner in SCANNER_TYPE:
                 run_kb = True if selected_scanner in ['kb', ALL_MODE] else False
                 if run_kb:
-                    if not check_kb_server_reachable(kb_url, kb_token):
+                    kb_reachable = check_kb_server_reachable(kb_url, kb_token)
+                    if not kb_reachable:
                         run_kb = False
                         run_kb_msg = f"KB({kb_url}) Unreachable"
 
