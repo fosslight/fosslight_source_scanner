@@ -143,14 +143,19 @@ def fetch_origin_urls_via_scan_job(
     file_hashes: List[str],
     kb_url: str,
     kb_token: str,
+    *,
+    unmatched_hashes: set[str] | None = None,
 ) -> KbScanJobResult:
     """
     Create a POST /scan/jobs request, poll until completion, and return a file_hash -> origin_url map.
     :param file_hashes: list of MD5 file hashes to look up.
     :param kb_url: KB API base URL.
     :param kb_token: KB API bearer token.
+    :param unmatched_hashes: Optional set to fill with explicit misses from a completed, unthrottled job.
     :return: origin URLs, optional failure message, and requested/returned file_hash counts.
     """
+    if unmatched_hashes is not None:
+        unmatched_hashes.clear()
     unique_hashes = list(dict.fromkeys(h for h in file_hashes if h))
     requested_count = len(unique_hashes)
     if not unique_hashes:
@@ -242,12 +247,23 @@ def fetch_origin_urls_via_scan_job(
 
         job_status = status.get("status", "")
         if job_status == "completed":
+            if skipped or status.get("error") or status.get("message"):
+                unmatched_hashes = None
+            error_hashes = set()
             for row in status.get("results", []):
                 if not isinstance(row, dict):
                     continue
                 file_hash = row.get("file_hash", "")
                 if row.get("success") and row.get("output") and file_hash:
                     origin_urls[file_hash] = row["output"]
+                if unmatched_hashes is not None and isinstance(file_hash, str):
+                    if row.get("error") or row.get("message"):
+                        error_hashes.add(file_hash)
+                    elif row.get("success") is False:
+                        unmatched_hashes.add(file_hash)
+            if unmatched_hashes is not None:
+                unmatched_hashes.intersection_update(unique_hashes)
+                unmatched_hashes.difference_update(origin_urls, error_hashes)
             logger.info(
                 f"KB scan job completed: job_id={job_id}, "
                 f"matched={len(origin_urls)}, failed={status.get('failed', 0)}"
