@@ -442,7 +442,9 @@ def _lookup_line_ending_fallback(
             matched_hashes.add(item._cached_kb_md5)
     if extra and extra.failure_message:
         logger.warning("KB line-ending fallback failed: %s", extra.failure_message)
-        return len(matched_hashes), f"line-ending fallback: {extra.failure_message}"
+        return len(matched_hashes), (
+            f"line-ending fallback incomplete (first-job matches kept): {extra.failure_message}"
+        )
     return len(matched_hashes), None
 
 

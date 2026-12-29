@@ -2,11 +2,12 @@
 # SPDX-License-Identifier: Apache-2.0
 
 import hashlib
+from types import SimpleNamespace
 from unittest.mock import patch
 
 from fosslight_source import _kb_client
 from fosslight_source._scan_item import SourceItem
-from fosslight_source.cli import merge_results
+from fosslight_source.cli import _lookup_line_ending_fallback, merge_results
 
 LF = b"int example = 42;\n" * 20
 CRLF = LF.replace(b"\n", b"\r\n")
@@ -56,3 +57,22 @@ def test_errors_and_rate_limits_exclude_retries():
         with patch.object(_kb_client, "_kb_request", side_effect=responses):
             _kb_client.fetch_origin_urls_via_scan_job(["miss", "error"], "", "", unmatched_hashes=misses)
         assert misses == expected
+
+
+def test_fallback_failure_message_keeps_first_job_matches():
+    item = SourceItem("a.c")
+    item._cached_kb_md5 = CRLF_HASH
+    first_job_urls = {"first-match": "https://example.com/src"}
+    fallback_result = SimpleNamespace(origin_urls={}, failure_message="scan job failed")
+
+    with patch.object(item, "_get_line_ending_fallback_hash", return_value=LF_HASH), patch(
+        "fosslight_source.cli.fetch_origin_urls_via_scan_job",
+        return_value=fallback_result,
+    ):
+        count, message = _lookup_line_ending_fallback(
+            [item], "", {CRLF_HASH}, [CRLF_HASH], first_job_urls, "", ""
+        )
+
+    assert count == 0
+    assert message == "line-ending fallback incomplete (first-job matches kept): scan job failed"
+    assert first_job_urls == {"first-match": "https://example.com/src"}
