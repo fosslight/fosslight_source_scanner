@@ -3,6 +3,7 @@
 # Copyright (c) 2020 LG Electronics Inc.
 # SPDX-License-Identifier: Apache-2.0
 
+import json
 import os
 import multiprocessing
 import warnings
@@ -25,6 +26,7 @@ from fosslight_util.exclude import (
 logger = logging.getLogger(constant.LOGGER_NAME)
 warnings.filterwarnings("ignore", category=FutureWarning)
 _PKG_NAME = "fosslight_source"
+SCANCODE_OUTPUT_FILE = "scancode_raw_result.json"
 
 _MAX_IN_MEMORY_ENV = "FOSSLIGHT_SCANCODE_MAX_IN_MEMORY"
 _SCANCODE_DEFAULT_MAX_IN_MEMORY = 10000
@@ -220,6 +222,23 @@ def _resolve_max_in_memory() -> int:
     return max(resolved, _SCANCODE_DEFAULT_MAX_IN_MEMORY)
 
 
+def _has_complete_raw_json(path: str, scan_ok: bool, results: dict) -> bool:
+    if not os.path.isfile(path) or os.path.getsize(path) == 0:
+        return False
+    # ScanCode reports both per-file errors and output plugin errors via scan_ok.
+    # Only reparse the potentially large output when the status is ambiguous.
+    if scan_ok:
+        return True
+    try:
+        with open(path, encoding="utf-8") as raw:
+            data = json.load(raw)
+    except (OSError, ValueError):
+        return False
+    files = data.get("files") if isinstance(data, dict) else None
+    expected_files = (results or {}).get("files")
+    return isinstance(files, list) and isinstance(expected_files, list) and len(files) == len(expected_files)
+
+
 def run_scan(
     path_to_scan: str, output_file_name: str = "",
     _write_json_file: bool = False, num_cores: int = -1,
@@ -228,7 +247,7 @@ def run_scan(
     time_out: int = 120, correct_mode: bool = True,
     correct_filepath: str = "", path_to_exclude: list = [],
     excluded_files: list = [], hide_progress: bool = False,
-    ui_mode: bool = False
+    ui_mode: bool = False, raw_output_dir: str = ""
 ) -> Tuple[bool, str, list, list]:
     if not called_by_cli:
         global logger
@@ -261,7 +280,7 @@ def run_scan(
                         output_files[i] = f"fosslight_report_src_{_file_time}"
 
         if _write_json_file:
-            output_json_file = os.path.join(output_path, "scancode_raw_result.json")
+            output_json_file = os.path.join(raw_output_dir or output_path, SCANCODE_OUTPUT_FILE)
         else:
             output_json_file = ""
 
@@ -314,8 +333,8 @@ def run_scan(
                     "quiet": hide_progress
                 }
                 _apply_scancode_unset_workaround(kwargs)
-                rc, results = cli.run_scan(path_to_scan, **kwargs)
-                if not rc:
+                scan_ok, results = cli.run_scan(path_to_scan, **kwargs)
+                if not scan_ok:
                     msg = "Source code analysis failed."
                     success = False
                 if results:
@@ -336,6 +355,9 @@ def run_scan(
                                 success = True
                             result_list = sorted(
                                 result_list, key=lambda row: (''.join(row.licenses)))
+                if output_json_file and not _has_complete_raw_json(output_json_file, scan_ok, results):
+                    success = False
+                    msg = f"Failed to write ScanCode raw JSON: {output_json_file}"
             except Exception as ex:
                 success = False
                 msg = str(ex)

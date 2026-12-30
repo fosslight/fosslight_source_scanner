@@ -5,6 +5,7 @@
 
 import sys
 import os
+import tempfile
 import time
 import warnings
 import logging
@@ -19,7 +20,7 @@ from fosslight_util.output_format import check_output_formats_v2, write_output_f
 from fosslight_util.write_excel import get_header_row
 from fosslight_util.correct import correct_with_yaml
 from fosslight_util.parsing_yaml import SUPPORT_OSS_INFO_FILES
-from .run_scancode import run_scan
+from .run_scancode import SCANCODE_OUTPUT_FILE, run_scan
 from fosslight_util.exclude import get_excluded_paths
 from ._exclude import EXCLUDE_FILENAME_SOURCE, is_excluded_source_filename, is_small_file
 from .run_scanoss import run_scanoss_py
@@ -134,6 +135,8 @@ def main() -> None:
             logger.info(yaml.safe_dump(_result_log, allow_unicode=True, sort_keys=True))
         except Exception as ex:
             logger.debug(f"Failed to print log.: {ex}")
+        if not result[0]:
+            sys.exit(1)
     else:
         logger.error(f"(-p option) Input path({path_to_scan}) is not a directory. Please enter a valid path.")
         sys.exit(1)
@@ -568,14 +571,32 @@ def _finalize_temp_output(
     final_output_path: str,
     publish: bool,
     log: Optional[logging.Logger] = None,
+    scan_success: bool = True,
 ) -> bool:
     """Copy scan artifacts from temp dir, then always remove the temp directory."""
     if not temp_output_path or not os.path.isdir(temp_output_path):
         return True
     publish_ok = True
     try:
-        if publish:
-            shutil.copytree(temp_output_path, final_output_path, dirs_exist_ok=True)
+        if not publish:
+            return True
+        # Copy only the contents so the private staging directory's mode stays local.
+        os.makedirs(final_output_path, exist_ok=True)
+        for name in os.listdir(temp_output_path):
+            source = os.path.join(temp_output_path, name)
+            target = os.path.join(final_output_path, name)
+            if name == SCANCODE_OUTPUT_FILE:
+                if not scan_success:
+                    continue
+                if os.path.isdir(target):
+                    publish_ok = False
+                    if log:
+                        log.error(f"Cannot publish ScanCode raw JSON: {target} is a directory.")
+                    continue
+            if os.path.isdir(source):
+                shutil.copytree(source, target, dirs_exist_ok=True)
+            else:
+                shutil.copy2(source, target)
     except Exception as ex:
         publish_ok = False
         if log:
@@ -636,7 +657,9 @@ def run_scanners(
     if output_path == "":
         output_path = os.getcwd()
     final_output_path = output_path
-    output_path = os.path.join(os.path.dirname(output_path), f'.fosslight_temp_{file_time}')
+    temp_parent = os.path.dirname(output_path) or os.curdir
+    os.makedirs(temp_parent, exist_ok=True)
+    output_path = tempfile.mkdtemp(prefix=f'.fosslight_temp_{file_time}_', dir=temp_parent)
     publish_temp_output = False
     logger = None
     publish_ok = True
@@ -684,6 +707,7 @@ def run_scanners(
                     correct_filepath, path_to_exclude,
                     hide_progress=hide_progress,
                     ui_mode=ui_mode,
+                    raw_output_dir=output_path,
                 )
             excluded_files = set(excluded_files) if excluded_files else set()
             if selected_scanner in ['scanoss', ALL_MODE]:
@@ -728,7 +752,7 @@ def run_scanners(
 
         publish_temp_output = True
     finally:
-        publish_ok = _finalize_temp_output(output_path, final_output_path, publish_temp_output, logger)
+        publish_ok = _finalize_temp_output(output_path, final_output_path, publish_temp_output, logger, scan_success=success)
 
     if publish_temp_output and not publish_ok:
         success = False
