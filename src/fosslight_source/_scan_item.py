@@ -7,6 +7,7 @@ import os
 import logging
 import re
 import hashlib
+import sys
 from bisect import insort
 import fosslight_util.constant as constant
 from fosslight_util.oss_item import FileItem, OssItem, get_checksum_sha1
@@ -63,8 +64,9 @@ class SourceItem(FileItem):
 
         self.checksum = get_checksum_sha1(value)
         self.kb_origin_url = ""  # URL from OSS KB
-        self.kb_evidence = ""   # Evidence from KB API (exact_match or code snippet)
+        self.kb_evidence = ""   # exact_match or line_ending_fallback
         self._cached_kb_md5: str | None = None  # None: not checked; empty: checked but no KB hash
+        self._kb_has_cr = False
 
     def __del__(self) -> None:
         pass
@@ -107,9 +109,13 @@ class SourceItem(FileItem):
 
             if os.path.isfile(file_path):
                 md5_hash = hashlib.md5()
+                check_cr = sys.platform == "win32"
+                self._kb_has_cr = False
                 with open(file_path, "rb") as f:
                     for chunk in iter(lambda: f.read(4096), b""):
                         md5_hash.update(chunk)
+                        if check_cr and not self._kb_has_cr and b"\r" in chunk:
+                            self._kb_has_cr = True
                 md5_hex = md5_hash.hexdigest()
                 try:
                     from scanoss.winnowing import Winnowing
@@ -124,10 +130,45 @@ class SourceItem(FileItem):
             logger.debug(f"Failed to compute MD5 for {self.source_name_or_path}: {e}")
         return md5_hex, wfp
 
-    def _apply_kb_origin_url(self, origin_url: str) -> tuple[str, str, str]:
+    def _get_line_ending_fallback_hash(self, path_to_scan: str) -> str:
+        """Return the LF hash only for unchanged text files containing CRLF."""
+        if not self._kb_has_cr:
+            return ""
+
+        from ._scancode_ignore_binaries import is_binary
+
+        file_path = os.path.join(path_to_scan, self.source_name_or_path)
+        try:
+            if is_binary(file_path):
+                return ""
+            original_hash = hashlib.md5()
+            alternate_hash = hashlib.md5()
+            pending_cr = b""
+            with open(file_path, "rb") as source:
+                for chunk in iter(lambda: source.read(65536), b""):
+                    original_hash.update(chunk)
+                    # A CRLF pair may straddle two chunks.
+                    data = pending_cr + chunk
+                    pending_cr = b"\r" if data.endswith(b"\r") else b""
+                    normalized = data.removesuffix(b"\r").replace(b"\r\n", b"\n")
+                    if b"\x00" in normalized or b"\r" in normalized:
+                        return ""
+                    alternate_hash.update(normalized)
+            if pending_cr:
+                return ""
+            if original_hash.hexdigest() != self._cached_kb_md5:
+                logger.warning("Skipping KB line-ending fallback: input changed: %s", self.source_name_or_path)
+                return ""
+            return alternate_hash.hexdigest()
+        except OSError as error:
+            logger.warning("Cannot read KB line-ending fallback input %s: %s",
+                           self.source_name_or_path, type(error).__name__)
+            return ""
+
+    def _apply_kb_origin_url(self, origin_url: str, evidence: str = "exact_match") -> tuple[str, str, str]:
         """Apply KB origin URL and return (oss_name, oss_version, download_url)."""
         self.kb_origin_url = origin_url
-        self.kb_evidence = "exact_match"
+        self.kb_evidence = evidence
         extracted_name, extracted_version, repo_url = self._extract_oss_info_from_url(origin_url)
         if extracted_name:
             self.oss_name = extracted_name
