@@ -3,6 +3,7 @@
 # Copyright (c) 2020 LG Electronics Inc.
 # SPDX-License-Identifier: Apache-2.0
 import os
+import json
 import shlex
 import subprocess
 import pytest
@@ -10,6 +11,8 @@ import shutil
 import sys
 import csv
 import glob
+import stat
+from pathlib import Path
 
 # Add project root to sys.path for importing FL Source modules
 sys.path.insert(0, os.path.join(os.path.dirname(__file__), '..', 'src'))
@@ -20,7 +23,7 @@ from fosslight_source._parsing_scancode_file_item import (
     filter_fsf_copyright_from_gpl_license_text,
 )
 
-remove_directories = ["test_scan", "test_scan2", "test_scan3"]
+remove_directories = ["test_scan", "test_scan2"]
 TEST_FILES_SCAN_DIR = "test_scan"
 
 
@@ -163,17 +166,122 @@ def test_exclude_command():
     print(f"Content of scan_exclude_result.csv:\n{content}")
 
 
-def test_json_command():
-    os.makedirs("test_scan3", exist_ok=True)
+@pytest.mark.parametrize("output, existing, json_option", [
+    ("out", False, "-j"),
+    ("out", True, "-j"),
+    ("out/", False, "-j"),
+    ("out/report.csv", False, "-j"),
+    ("out", False, ""),
+])
+def test_json_command(tmp_path, monkeypatch, output, existing, json_option):
+    monkeypatch.chdir(tmp_path)
+    project = tmp_path / "project"
+    project.mkdir()
+    (project / "sample.py").write_text("# SPDX-License-Identifier: MIT\n", encoding="utf-8")
+    if existing:
+        (tmp_path / "out").mkdir()
 
-    success, _ = run_command("fosslight_source -p tests/test_files -m -j -o test_scan3/")
-    assert success is True, "Test release: Failed to generate JSON files"
+    success, msg = run_command(f"fosslight_source -p project -s scancode -c 0 -m {json_option} -o {output}")
+    assert success, msg
+    raw = tmp_path / "out" / "scancode_raw_result.json"
+    if json_option:
+        assert any(item["path"] == "sample.py" for item in json.loads(raw.read_text(encoding="utf-8"))["files"])
+    else:
+        assert not raw.exists()
+    if output.endswith(".csv"):
+        assert (tmp_path / output).is_file()
 
 
-def test_ls_test_scan3_command():
-    files_in_test_scan3 = os.listdir("test_scan3")
-    assert len(files_in_test_scan3) > 0, "Test Release: test_scan3 is empty"
-    print(f"Files in test_scan3: {files_in_test_scan3}")
+@pytest.fixture
+def raw_json_cli(tmp_path, monkeypatch):
+    from fosslight_source import cli
+
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setattr("fosslight_util.set_log.init_check_latest_version", lambda *args: None)
+    monkeypatch.setattr(sys, "argv", ["fosslight_source", "-s", "scancode", "-j", "-o", "out"])
+    return cli
+
+
+@pytest.mark.skipif(os.name == "nt", reason="POSIX directory permissions")
+@pytest.mark.parametrize("existing", [False, True])
+def test_publish_preserves_output_permissions(tmp_path, raw_json_cli, existing):
+    staging = tmp_path / "staging"
+    staging.mkdir(mode=0o700)
+    (staging / "report.csv").write_text("report", encoding="utf-8")
+    output = tmp_path / "out"
+    if existing:
+        output.mkdir()
+        output.chmod(0o775)
+        expected = 0o775
+    else:
+        reference = tmp_path / "reference"
+        reference.mkdir()
+        expected = stat.S_IMODE(reference.stat().st_mode)
+
+    assert raw_json_cli._finalize_temp_output(str(staging), str(output), True)
+    assert stat.S_IMODE(output.stat().st_mode) == expected
+    assert (output / "report.csv").is_file()
+
+
+def test_file_error_keeps_complete_raw_json(tmp_path, monkeypatch, raw_json_cli):
+    results = {"headers": [{"errors": ["Timeout: sample.py"]}], "files": []}
+
+    def scan(*args, **kwargs):
+        Path(kwargs["output_json_pp"]).write_text(json.dumps(results), encoding="utf-8")
+        return False, results
+
+    monkeypatch.setattr("fosslight_source.run_scancode.cli.run_scan", scan)
+    raw_json_cli.main()
+    raw = tmp_path / "out" / "scancode_raw_result.json"
+    assert json.loads(raw.read_text(encoding="utf-8")) == results
+
+
+@pytest.mark.parametrize("content", [None, "", '{"files": [', '{}', '{"files": [{}]}'])
+def test_failed_raw_json_fails_cli(tmp_path, monkeypatch, caplog, raw_json_cli, content):
+    def failed_scan(*args, **kwargs):
+        if content is not None:
+            Path(kwargs["output_json_pp"]).write_text(content, encoding="utf-8")
+        return False, {"files": []}
+
+    monkeypatch.setattr("fosslight_source.run_scancode.cli.run_scan", failed_scan)
+    with pytest.raises(SystemExit) as exc:
+        raw_json_cli.main()
+    assert exc.value.code == 1
+    assert "scancode_raw_result.json" in caplog.text
+    assert not (tmp_path / "out" / "scancode_raw_result.json").exists()
+
+
+def test_raw_json_directory_conflict(tmp_path, monkeypatch, caplog, raw_json_cli):
+    def scan(*args, **kwargs):
+        Path(kwargs["output_json_pp"]).write_text('{"files": []}', encoding="utf-8")
+        return True, {"files": []}
+
+    conflict = tmp_path / "out" / "scancode_raw_result.json"
+    conflict.mkdir(parents=True)
+    monkeypatch.setattr("fosslight_source.run_scancode.cli.run_scan", scan)
+    with pytest.raises(SystemExit) as exc:
+        raw_json_cli.main()
+    assert exc.value.code == 1
+    assert "scancode_raw_result.json" in caplog.text
+    assert not list(conflict.iterdir())
+
+
+def test_overlapping_scans_isolate_raw_json(tmp_path, monkeypatch, raw_json_cli):
+    monkeypatch.setattr(raw_json_cli, "timestamp_for_filename", lambda start: "20261230_000000")
+
+    def scan(*args, **kwargs):
+        if kwargs["output_json_pp"]:
+            Path(kwargs["output_json_pp"]).write_text('{"files": []}', encoding="utf-8")
+            success, msg, *_ = raw_json_cli.run_scanners(".", "second", selected_scanner="scancode")
+            assert success, msg
+        return True, {"files": []}
+
+    monkeypatch.setattr("fosslight_source.run_scancode.cli.run_scan", scan)
+    success, msg, *_ = raw_json_cli.run_scanners(".", "first", write_json_file=True, selected_scanner="scancode")
+    assert success, msg
+    assert (tmp_path / "first" / "scancode_raw_result.json").is_file()
+    assert not (tmp_path / "second" / "scancode_raw_result.json").exists()
+    assert not list(tmp_path.glob(".fosslight_temp_*"))
 
 
 def test_flake8():
